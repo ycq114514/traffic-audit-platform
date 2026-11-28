@@ -1,0 +1,30 @@
+# Credentials and local settings
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.key
+*.pem
+.npmrc
+.pypirc
+# Local dependencies, generated output and runtime data
+.venv/
+venv/
+node_modules/
+dist/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+.workbuddy/
+.idea/
+.vscode/
+!traffic-audit-backend/examples/access.log

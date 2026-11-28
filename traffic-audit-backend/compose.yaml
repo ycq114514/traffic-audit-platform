@@ -1,0 +1,67 @@
+name: traffic-audit
+x-backend: &backend
+  build: .
+  env_file: .env
+  environment: &environment
+    AUDIT_DATABASE_URL: postgresql+psycopg://audit:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/audit
+    AUDIT_TASK_MODE: celery
+    AUDIT_REDIS_URL: redis://redis:6379/0
+    AUDIT_DATA_DIR: /app/data
+    AUDIT_OLLAMA_URL: ${AUDIT_OLLAMA_URL:-http://host.docker.internal:11434}
+  volumes:
+    - uploads:/app/data
+  extra_hosts:
+    - host.docker.internal:host-gateway
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: audit
+      POSTGRES_USER: audit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U audit -d audit"]
+      interval: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      retries: 20
+  api:
+    <<: *backend
+    ports:
+      - 127.0.0.1:8000:8000
+    command: [sh, -c, "python -m audit_backend.manage init-db && exec uvicorn audit_backend.main:app_factory --factory --host 0.0.0.0 --port 8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 20
+      start_period: 15s
+  worker:
+    <<: *backend
+    command: [celery, -A, audit_backend.celery_app:celery_app, worker, --loglevel=INFO, --concurrency=2]
+    depends_on:
+      api:
+        condition: service_healthy
+  scheduler:
+    <<: *backend
+    command: [celery, -A, audit_backend.celery_app:celery_app, beat, --loglevel=INFO, --schedule=/app/data/celerybeat-schedule]
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  postgres:
+  redis:
+  uploads:

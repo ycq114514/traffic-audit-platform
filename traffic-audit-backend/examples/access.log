@@ -1,0 +1,5 @@
+192.0.2.1 - - [10/Nov/2026:08:00:01 +0800] "GET / HTTP/1.1" 200 1024 "-" "ExampleBrowser" rt=0.012
+192.0.2.1 - - [10/Nov/2026:08:00:02 +0800] "GET /api/items?token=example-only HTTP/1.1" 200 2048 "-" "ExampleBrowser" rt=0.025
+198.51.100.2 - - [10/Nov/2026:08:00:03 +0800] "GET /missing HTTP/1.1" 404 120 "-" "ExampleBrowser" rt=0.008
+198.51.100.2 - - [10/Nov/2026:08:00:04 +0800] "GET /api/report HTTP/1.1" 503 300 "-" "ExampleBrowser" rt=0.420
+192.0.2.1 - - [10/Nov/2026:08:00:01 +0800] "GET / HTTP/1.1" 200 1024 "-" "ExampleBrowser" rt=0.012
