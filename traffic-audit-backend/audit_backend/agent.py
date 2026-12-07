@@ -2,6 +2,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
+from ipaddress import ip_address
 from typing import TypedDict
 
 import httpx
@@ -13,6 +14,7 @@ from .db import now
 from .knowledge import search
 from .model_client import ModelAPIError, request_model_json
 from .models import AccessLog, AuditRun, AuditStep, AuditStreamEvent, Evidence, SecurityEvent
+from .report_facts import ground_model_report
 from .schemas import AuditDecision, ReportDraft, ToolArguments, iso
 
 RISK_ORDER = {
@@ -108,6 +110,11 @@ def perform_tool(session, runtime, audit, name, arguments):
         )
         if audit.event_id:
             query = query.where(SecurityEvent.id == audit.event_id)
+            scope["event_id"] = audit.event_id
+        if args.client_ip is not None:
+            query = query.where(SecurityEvent.client_ip == args.client_ip)
+        if args.path is not None:
+            query = query.where(SecurityEvent.path == args.path)
         rows = list(session.scalars(query.order_by(SecurityEvent.time_start, SecurityEvent.id).limit(101)))
         items = []
         for row in rows[:100]:
@@ -129,11 +136,22 @@ def perform_tool(session, runtime, audit, name, arguments):
     raise ValueError("Unknown tool")
 
 
-def execute_tool(context, audit_id, tool, arguments):
+def prepare_tool_call(tool, arguments, focus):
+    arguments = ToolArguments.model_validate(arguments).model_dump()
+    spec = {"tool": tool, "arguments": arguments}
+    if tool == "get_event_evidence":
+        for field in ("client_ip", "path"):
+            if arguments[field] is None:
+                arguments[field] = focus.get(field)
+        # Old event lookups could include unrelated subjects even for identical arguments.
+        spec["version"] = 2
+    return arguments, stable_hash(spec)
+
+
+def execute_tool(context, audit_id, tool, arguments, focus):
     if tool not in TOOLS:
         raise ValueError("Tool not allowed")
-    arguments = ToolArguments.model_validate(arguments).model_dump()
-    key = stable_hash({"tool": tool, "arguments": arguments})
+    arguments, key = prepare_tool_call(tool, arguments, focus)
     runtime = context.runtime
     with runtime.db.session.begin() as session:
         context.guard(session)
@@ -218,19 +236,37 @@ def initial_focus(audit, session):
         event = session.get(SecurityEvent, audit.event_id)
         return {"client_ip": event.client_ip, "path": event.path}
     result = {}
-    match = re.search(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", audit.question)
-    if match:
-        result["client_ip"] = match[0]
-    match = re.search(r"/[A-Za-z0-9_./%-]+", audit.question)
+    # Select an address literal, then normalize it just as the log importer does.
+    candidates = re.finditer(
+        r"(?<![A-Za-z0-9_])(?:(?:[A-Fa-f0-9]{0,4}:){2}[A-Fa-f0-9:.]*|(?:[0-9]+\.){3}[0-9.]+)"
+        r"(?![A-Za-z0-9_])",
+        audit.question,
+    )
+    for candidate in candidates:
+        try:
+            result["client_ip"] = str(ip_address(candidate[0].rstrip(".")))
+            break
+        except ValueError:
+            continue
+    match = re.search(r"/[A-Za-z0-9_./%-]+|(?<![\w/])/(?![\w/])", audit.question)
     if match:
         result["path"] = match[0]
     return result
 
 
+def events_for_focus(observations, focus):
+    for observation in observations:
+        if observation["tool"] == "get_event_evidence":
+            scope = observation["result"]["scope"]
+            if scope.get("client_ip") == focus.get("client_ip") and scope.get("path") == focus.get("path"):
+                return observation
+    return None
+
+
 def rule_report(audit, state):
     observations = state.get("observations", [])
     aggregate = next((o for o in observations if o["tool"] == "aggregate_traffic"), None)
-    event_result = next((o for o in observations if o["tool"] == "get_event_evidence"), None)
+    event_result = events_for_focus(observations, aggregate["result"]["scope"]) if aggregate else None
     limitations = [
         "自动规则使用单个导入批次内的 UTC 分钟窗口，跨批次联合检测尚未启用。",
         "当前访问日志不能确认账号登录结果或攻击是否成功。",
@@ -277,10 +313,11 @@ def rule_report(audit, state):
             limitations.append(f"{observation['tool']} 返回的是受限样本或候选集，不能代表全部明细。")
     if state.get("mode") != "react":
         limitations.append("本报告由确定性规则流程生成；未完成大模型 ReAct 分析。")
-    count = aggregate["result"]["request_count"] if aggregate else 0
+    count_summary = (
+        f"已核查 {aggregate['result']['request_count']} 条匹配请求" if aggregate else "未取得流量统计"
+    )
     return {
-        "summary": f"已核查 {count} 条匹配请求，汇总 {max(0, len(findings) - 1)} 项规则提示。"
-        "异常性质需结合证据与业务记录复核。",
+        "summary": f"{count_summary}，汇总 {len(levels)} 项规则提示。异常性质需结合证据与业务记录复核。",
         "risk_level": max(levels, key=lambda level: RISK_ORDER[level]) if levels else "unknown",
         "findings": findings,
         "limitations": list(dict.fromkeys(limitations)),
@@ -297,7 +334,8 @@ def model_decision(settings, audit, state, timeout):
         "get_event_evidence(规则事件)、search_knowledge(知识检索)。参数仅含 client_ip,path,limit,query。"
         "站点、时间、批次和文档版本由后端固定，不能修改。"
         "先查询证据，按结果决定后续动作，结束用 action=finish 和 report。"
-        "每个 finding 必须引用当前 observations 中的 evidence_id。不要把日志样本当完整统计。"
+        "每个 finding 必须引用实际支持它的 evidence_id。统计摘要和 facts 由后端根据引用填写，facts 返回空列表。"
+        "标题、评估、限制、建议请写定性解释；数值留给证据字段。不要把日志样本当完整统计。"
         "不能由 HTTP 状态码推断业务登录结果；不能把规则触发认定为攻击成功。"
         "缺失基线时不能编造增长率。回答使用中文，不输出内部思维过程。"
     )
@@ -389,29 +427,14 @@ def run_audit(context, audit_id):
                 if decision["action"] == "finish":
                     draft = ReportDraft.model_validate(decision["report"]).model_dump()
                     available = {o["evidence_id"] for o in state["observations"]}
-                    if any(
+                    if not draft["findings"] or any(
                         key not in available
                         for finding in draft["findings"]
                         for key in finding["evidence_ids"]
                     ):
-                        raise ValueError("Unknown citation")
-                    draft["limitations"] = list(
-                        dict.fromkeys(
-                            draft["limitations"]
-                            + state["limitations"]
-                            + [
-                                "引用存在性已校验；模型文字仍需根据原始证据复核。",
-                                "访问日志不能证明业务登录结果或攻击成功。",
-                            ]
-                        )
-                    )
+                        raise ValueError("Missing or unknown citation")
                     return {"report": draft, "decision": None}
-                key = stable_hash(
-                    {
-                        "tool": decision["tool"],
-                        "arguments": ToolArguments.model_validate(decision["arguments"]).model_dump(),
-                    }
-                )
+                _, key = prepare_tool_call(decision["tool"], decision["arguments"], focus)
                 if key in {o["call_key"] for o in state["observations"]}:
                     raise ValueError("Repeated tool call")
                 return {"decision": decision}
@@ -424,6 +447,8 @@ def run_audit(context, audit_id):
                     "limitations": state["limitations"] + [reason + "，已转入规则流程。"],
                 }
         done = {o["tool"] for o in state["observations"]}
+        if not events_for_focus(state["observations"], focus):
+            done.discard("get_event_evidence")
         for tool in ("get_event_evidence", "query_logs", "compare_baseline", "search_knowledge"):
             if tool not in done:
                 arguments = {"query": audit.question, "limit": 5} if tool == "search_knowledge" else focus
@@ -435,7 +460,7 @@ def run_audit(context, audit_id):
         if decision is None:
             return {}
         try:
-            observation = execute_tool(context, audit_id, decision["tool"], decision["arguments"])
+            observation = execute_tool(context, audit_id, decision["tool"], decision["arguments"], focus)
             with runtime.db.session.begin() as session:
                 job = context.guard(session)
                 job.progress = min(95, (state["calls"] + 1) * 100 // runtime.settings.max_tool_calls)
@@ -462,7 +487,30 @@ def run_audit(context, audit_id):
         graph = builder.compile(checkpointer=saver)
         config = {"configurable": {"thread_id": audit_id}, "recursion_limit": 60}
         snapshot = graph.get_state(config)
-        if snapshot.values and not snapshot.next:
+        # An unfinished audit can outlive a deployment. Do not carry old, unfiltered
+        # event observations (or a draft citing them) into a newly published report.
+        obsolete_event_ids = {
+            observation["evidence_id"]
+            for observation in snapshot.values.get("observations", [])
+            if (
+                observation["tool"] == "get_event_evidence"
+                and observation["call_key"]
+                != prepare_tool_call("get_event_evidence", observation["arguments"], focus)[1]
+            )
+        }
+        if obsolete_event_ids:
+            state = {
+                **snapshot.values,
+                "observations": [
+                    o for o in snapshot.values["observations"] if o["evidence_id"] not in obsolete_event_ids
+                ],
+                "partial": True,
+                "mode": "rules" if audit.mode == "rules" else "react_fallback",
+                "limitations": snapshot.values["limitations"]
+                + ["恢复任务时排除了旧版事件查询，事件需重新核查。"],
+            }
+            state["report"] = rule_report(audit, state)
+        elif snapshot.values and not snapshot.next:
             state = snapshot.values
         else:
             initial = (
@@ -486,10 +534,21 @@ def run_audit(context, audit_id):
         current = session.get(AuditRun, audit_id)
         current.mode = state["mode"]
         report = ReportDraft.model_validate(state["report"]).model_dump()
-        # Recheck citation ownership after checkpoint restoration.
-        available = set(session.scalars(select(Evidence.id).where(Evidence.audit_id == audit_id)))
-        if any(key not in available for finding in report["findings"] for key in finding["evidence_ids"]):
+        # Read the committed snapshots, including after resuming a saved graph.
+        snapshots = {
+            key: (tool, payload)
+            for key, tool, payload in session.execute(
+                select(Evidence.id, AuditStep.tool, Evidence.payload)
+                .join(AuditStep, AuditStep.evidence_id == Evidence.id)
+                .where(Evidence.audit_id == audit_id, AuditStep.audit_id == audit_id)
+            )
+        }
+        if any(key not in snapshots for finding in report["findings"] for key in finding["evidence_ids"]):
             raise ValueError("Invalid report evidence")
+        if state["mode"] == "react" and not state["partial"]:
+            primary_id = state["observations"][0]["evidence_id"]
+            report = ground_model_report(report, snapshots, primary_id, state["limitations"])
+            report = ReportDraft.model_validate(report).model_dump()
         current.report = {
             "audit_id": audit_id,
             "status": status,

@@ -152,6 +152,8 @@ def compare_baseline(session, audit, client_ip=None, path=None):
             "batch_ids": audit.batch_ids,
             "start": iso(audit.time_start),
             "end": iso(audit.time_end),
+            "client_ip": client_ip,
+            "path": path,
         },
         "truncated": False,
     }

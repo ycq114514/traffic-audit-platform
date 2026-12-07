@@ -14,6 +14,11 @@ const store = useSiteStore()
 const route = useRoute()
 const router = useRouter()
 
+function siteLabel(siteId: string) {
+  const site = store.sites.find((item) => item.id === siteId)
+  return site ? `${site.name}（${site.domain}）` : siteId
+}
+
 const filters = ref({
   client_ip: (route.query.client_ip as string) ?? '',
   method: (route.query.method as string) ?? '',
@@ -167,7 +172,7 @@ onMounted(load)
     </el-form>
 
     <StateBlock :loading="loading && !result" :error="error" :forbidden="forbidden" @retry="load">
-      <LogTable :logs="result?.items ?? []" :loading="loading" @row-click="openDetail" />
+      <LogTable :logs="result?.items ?? []" :site-label="siteLabel" :loading="loading" @row-click="openDetail" />
       <div style="display: flex; justify-content: flex-end; margin-top: 12px">
         <el-pagination
           background
@@ -186,6 +191,7 @@ onMounted(load)
   <el-drawer v-model="drawer" title="日志详情（已脱敏）" size="480px">
     <div v-loading="detailLoading" style="min-height: 120px">
       <el-descriptions v-if="detail" :column="1" border size="small">
+        <el-descriptions-item label="所属网站">{{ siteLabel(detail.site_id) }}</el-descriptions-item>
         <el-descriptions-item label="时间">{{ detail.timestamp }}</el-descriptions-item>
         <el-descriptions-item label="来源 IP">{{ detail.client_ip }}</el-descriptions-item>
         <el-descriptions-item label="方法">{{ detail.method }}</el-descriptions-item>
